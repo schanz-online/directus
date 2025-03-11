@@ -571,7 +571,7 @@ function getInactiveCollection(error: any): string | null {
 				</VDialog>
 
 				<PrivateViewHeaderBarActionButton
-					v-if="selection.length > 0 && !isVersion"
+					v-if="selection.length > 0 && !isVersion && false"
 					v-tooltip.bottom="batchEditAllowed ? $t('edit') : $t('not_allowed')"
 					variant="ghost"
 					:disabled="batchEditAllowed === false"
