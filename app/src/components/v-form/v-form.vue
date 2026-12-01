@@ -2,7 +2,7 @@
 import { useElementSize } from '@directus/composables';
 import { Field, ValidationError } from '@directus/types';
 import { assign, cloneDeep, isEmpty, isEqual, isNil, omit } from 'lodash-es';
-import { computed, provide, ref, watch } from 'vue';
+import { computed, inject, onBeforeUpdate, provide, ref, watch, watchEffect } from 'vue';
 import VDivider from '../v-divider.vue';
 import VInfo from '../v-info.vue';
 import type { MenuOptions } from './components/form-field-menu.vue';
@@ -14,6 +14,7 @@ import { getFormFields } from './utils/get-form-fields';
 import { selectiveClone } from './utils/selective-clone';
 import { updateFieldWidths } from './utils/update-field-widths';
 import { updateSystemDivider } from './utils/update-system-divider';
+import api from '@/api';
 import { CollabContext } from '@/composables/use-collab';
 import { useFieldsStore } from '@/stores/fields';
 import type { ContentVersionMaybeNew } from '@/types/versions';
@@ -200,6 +201,15 @@ watch(
 
 provide('values', values);
 
+interface ShadowAllValues {
+	parent: ShadowAllValues | null;
+	collection: string | null;
+	primaryKey: string | number | null;
+	relatedItems: Record<string, Record<string | number, Record<string, unknown>>>;
+	relatedKeys: [Field, string | number][];
+	values: Record<string, unknown>;
+}
+
 function useForm() {
 	const fieldsStore = useFieldsStore();
 	const fields = ref<Field[]>(getFields());
@@ -219,6 +229,140 @@ function useForm() {
 
 	const formFields = getFormFields(fields);
 
+	const shadowValuesWithDefault = computed(() => {
+		return Object.assign({}, defaultValues.value, values.value);
+	});
+
+	const shadowCollection = computed(() => {
+		return props.fields?.[0]?.collection ?? null;
+	});
+
+	const shadowPrimaryKey = computed(() => {
+		return props.primaryKey ?? null;
+	});
+
+	const shadowRelatedFields = computed(() => {
+		return fields.value.filter((field) => field.meta?.special?.includes('m2o') ?? false);
+	});
+
+	const shadowRelatedKeys = computed<[Field, string | number][]>(() => {
+		const v = shadowValuesWithDefault.value;
+
+		return shadowRelatedFields.value
+			.filter((field) => Object.hasOwn(v, field.field) && v[field.field] != null)
+			.map((field) => {
+				const value = v[field.field];
+
+				return [field, typeof value === 'object' ? value[field.schema!.foreign_key_column!] : value];
+			});
+	});
+
+	const shadowRelatedItems = ref<Record<string, Record<string | number, Record<string, unknown>>>>({});
+	let shadowOldRelatedKeys: [Field, string | number][] = [];
+
+	watchEffect(async () => {
+		if (isEqual(shadowOldRelatedKeys, shadowRelatedKeys.value)) {
+			return;
+		}
+
+		shadowOldRelatedKeys = shadowRelatedKeys.value;
+
+		const data = await Promise.all(
+			shadowOldRelatedKeys.map(async ([field, key]) => {
+				try {
+					const collection = field.schema!.foreign_key_table;
+					const response = await api.get(`/items/${collection}/${key}`);
+					return [collection, key, response.data.data];
+				} catch {
+					return [null, null, {}];
+				}
+			}),
+		);
+
+		const result: Record<string, Record<string | number, Record<string, unknown>>> = {};
+
+		for (const [collection, key, item] of data) {
+			if (collection != null && key != null) {
+				if (!Object.hasOwn(result, collection)) {
+					result[collection] = {};
+				}
+
+				result[collection]![key] = item;
+			}
+		}
+
+		shadowRelatedItems.value = result;
+	});
+
+	const shadowParentAllValues = inject('shadowAllValues', ref<ShadowAllValues | null>(null));
+
+	const shadowAllValues = computed((): ShadowAllValues => {
+		return {
+			parent: shadowParentAllValues.value,
+			collection: shadowCollection.value,
+			primaryKey: shadowPrimaryKey.value,
+			relatedItems: shadowRelatedItems.value,
+			relatedKeys: shadowRelatedKeys.value,
+			values: shadowValuesWithDefault.value,
+		};
+	});
+
+	provide('shadowAllValues', shadowAllValues);
+
+	const shadowConditionValues = computed(() => {
+		function replaceRelatedFields(
+			parent: ShadowAllValues | null,
+			relatedKeys: [Field, string | number][],
+			relatedItems: Record<string, Record<string | number, Record<string, unknown>>>,
+			values: Record<string, unknown>,
+			depth: number,
+		): Record<string, unknown> {
+			const result = { ...values };
+
+			for (const [field, key] of relatedKeys) {
+				const relatedTable = field.schema!.foreign_key_table!;
+				const value = values[field.field];
+				const modifiedValues = typeof value === 'object' ? value : {};
+				let cur = parent;
+				let relatedValues = null;
+
+				while (cur != null) {
+					if (cur.collection === relatedTable && cur.primaryKey == key) {
+						relatedValues =
+							depth <= 0
+								? replaceRelatedFields(cur.parent, cur.relatedKeys, cur.relatedItems, cur.values, depth + 1)
+								: cur.values;
+
+						break;
+					}
+
+					cur = cur.parent;
+				}
+
+				if (relatedValues === null) {
+					relatedValues = relatedItems[relatedTable]?.[key] ?? null;
+				}
+
+				if (relatedValues != null) {
+					result[field.field] = {
+						...relatedValues,
+						...modifiedValues,
+					};
+				}
+			}
+
+			return result;
+		}
+
+		return replaceRelatedFields(
+			shadowAllValues.value.parent,
+			shadowAllValues.value.relatedKeys,
+			shadowAllValues.value.relatedItems,
+			shadowAllValues.value.values,
+			0,
+		);
+	});
+
 	const hasConditions = computed(() =>
 		formFields.value.some((field) => Array.isArray(field.meta?.conditions) && field.meta.conditions.length > 0),
 	);
@@ -226,11 +370,9 @@ function useForm() {
 	// Reads values only when a field has conditions, and reuses unchanged field objects,
 	// so typing doesn't hand every field (and nested group form) a new object
 	const fieldsWithConditions = computed<Field[]>((previous) => {
-		const valuesWithDefaults = hasConditions.value ? Object.assign({}, defaultValues.value, values.value) : {};
-
-		let fields = formFields.value.map((field) =>
-			applyConditions(valuesWithDefaults, setPrimaryKeyReadonly(field), props.version),
-		);
+		let fields = formFields.value.map((field) => {
+			return applyConditions(shadowConditionValues.value, setPrimaryKeyReadonly(field), props.version);
+		});
 
 		fields = pushGroupOptionsDown(fields);
 		updateSystemDivider(fields, isFieldVisible);
